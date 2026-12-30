@@ -1,0 +1,26 @@
+# ~/.config/dczen/config
+# Everything is optional; these are the usual values.
+
+# Minutes, 1-180. The keys + and - change these before the clock is started.
+work = 25
+break = 5
+long_break = 15
+
+# Periods of work before the long break: 1-12.
+rounds = 4
+
+# Does the break begin by itself when the work ends, and the work when the break ends?
+# Work begins by itself only when dczen is open.
+auto_break = yes
+auto_work = no
+
+# Show the seconds, or only the minutes. The last minute has always seconds. Key c.
+seconds = yes
+
+# At the end of a period: the bell of the terminal (key m), and a message on the desktop
+# with notify-send, if there is one.
+sound = yes
+notify = yes
+
+# A theme for dczen only. Without this it has the one that the dc programs share. Key t.
+#theme = nord

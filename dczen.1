@@ -1,0 +1,102 @@
+.TH DCZEN 1 2026-12-31 "dczen 0.1.0" "User Commands"
+.SH NAME
+dczen \- calm focus timer
+.SH SYNOPSIS
+.B dczen
+.RI [ options ]
+.RI [ command ]
+.SH DESCRIPTION
+.B dczen
+shows a large clock that counts down periods of work and the breaks between them, and
+tells how much has been worked each day and week.
+The clock goes on when
+.B dczen
+is closed.
+Press ? in the program for its keys.
+.SH OPTIONS
+.TP
+.BR \-w ", " \-\-work " \fIMIN\fR"
+Minutes of work, 1\-180.
+.TP
+.BR \-b ", " \-\-break " \fIMIN\fR"
+Minutes of a break.
+.TP
+.BR \-l ", " \-\-long\-break " \fIMIN\fR"
+Minutes of the break after the last round.
+.TP
+.BR \-r ", " \-\-rounds " \fIN\fR"
+Periods of work before a long break, 1\-12.
+.TP
+.BR \-t ", " \-\-theme " \fINAME\fR"
+.BR shared ,
+or a theme of the dc programs.
+.TP
+.BI \-\-colors " N"
+0, 16, 256 or 24bit.
+.TP
+.BR \-\-ascii ", " \-\-unicode
+Draw without Unicode, or with it whatever the locale is.
+.TP
+.B \-\-no\-mouse
+Leave the mouse to the terminal.
+.TP
+.BR \-h ", " \-\-help
+Show the help.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH COMMANDS
+These end at once.
+.TP
+.BR start ", " pause ", " toggle
+Start the clock or go on, pause it, or do the one of these that is possible.
+.TP
+.B skip
+End this period and begin the next one.
+.TP
+.B stop
+Stop, and begin again from the first round.
+.TP
+.BR status " [" \-\-json ]
+What the clock says.
+.TP
+.BR weeks " [\fIN\fR]"
+The last
+.I N
+weeks as a table, 10 if it is not given.
+.SH FILES
+.TP
+.I ~/.config/dczen/config
+Settings, all optional:
+.BR work ", " break " and " long_break
+(minutes),
+.BR rounds ,
+.BR auto_break ", " auto_work ", " seconds ", " sound ", " notify
+(yes or no) and
+.BR theme .
+.TP
+.I ~/.config/dc/config
+Settings shared by the dc programs.
+.TP
+.I ~/.local/share/dczen/log
+What has been worked: when it began, the seconds, and full or part.
+.TP
+.I ~/.local/state/dczen/now
+The clock, which
+.BR dcos (1)
+shows on its panel.
+.SH ENVIRONMENT
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_STATE_HOME
+Other places for the files.
+.TP
+.BR COLORTERM ", " TERM ", " NO_COLOR
+Decide about the colors.
+.SH EXIT STATUS
+0 on success, 1 if there is no terminal or the clock could not be saved, 2 if the options are
+wrong.
+.B status
+ends with 1 when no clock runs.
+.SH SEE ALSO
+.BR dcos (1),
+.BR dcboard (1)
