@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION     "0.1.0"
+#define VERSION     "0.1.1"
 #define MAX_ROWS    300
 #define MAX_COLS    600
 #define MAX_MINUTES 180
@@ -808,12 +808,13 @@ static void use_theme(int pick)
  * tells how much of it is ink, so the edges are smooth in every size.
  */
 #define TALL  1.7
-#define THICK .105 /* half of a line */
+#define THICK .088 /* half of a line */
 #define GAP   .46
 
-struct stroke { char kind; double a, b, c, d, e; }; /* 'l' x y x y, 'a' x y r from to, in degrees */
+/* 'l' x y x y, 'a' x y r from to, in degrees, 'o' x y, half of the width and height, how square */
+struct stroke { char kind; double a, b, c, d, e; };
 static const struct stroke digits[10][4] = {
-	{ { 'a', .5, .5, .5, 180, 360 }, { 'a', .5, 1.2, .5, 0, 180 }, { 'l', 0, .5, 0, 1.2, 0 }, { 'l', 1, .5, 1, 1.2, 0 } },
+	{ { 'o', .5, .85, .5, .85, 2.3 } },
 	{ { 'l', .2, .34, .62, 0, 0 }, { 'l', .62, 0, .62, 1.7, 0 } },
 	{ { 'a', .5, .5, .5, 185, 400 }, { 'l', .883, .821, 0, 1.7, 0 }, { 'l', 0, 1.7, 1, 1.7, 0 } },
 	{ { 'a', .5, .41, .41, 200, 450 }, { 'a', .5, 1.26, .44, 270, 515 } },
@@ -832,6 +833,11 @@ static double stroke_distance(const struct stroke *s, double x, double y)
 		double t = ((x - s->a) * dx + (y - s->b) * dy) / (dx * dx + dy * dy);
 		t = fmin(fmax(t, 0), 1);
 		return hypot(x - s->a - t * dx, y - s->b - t * dy);
+	}
+	if (s->kind == 'o') { /* near the line this is as good as exact */
+		double u = fmax(fabs(x - s->a) / s->c, 1e-6), v = fmax(fabs(y - s->b) / s->d, 1e-6);
+		double f = pow(pow(u, s->e) + pow(v, s->e), 1 / s->e);
+		return fabs(f - 1) / hypot(pow(u / f, s->e - 1) / s->c, pow(v / f, s->e - 1) / s->d);
 	}
 	double a = atan2(y - s->b, x - s->a) * 180 / M_PI, from = s->d * M_PI / 180, to = s->e * M_PI / 180;
 	while (a < s->d)
@@ -865,15 +871,51 @@ static double big_width(const char *s, double scale)
 	return w;
 }
 
+/*
+ * A cell from the ink in its quarters: the two shades and the block that are nearest to it.
+ * With few colors there is only ink or none.
+ */
+static void put_quarters(int y, int x, const double ink[4], uint32_t c)
+{
+	/* bits: upper left, upper right, lower left, lower right */
+	static const uint16_t block[16] = { ' ', 0x2598, 0x259d, 0x2580, 0x2596, 0x258c, 0x259e, 0x259b,
+	                                    0x2597, 0x259a, 0x2590, 0x259c, 0x2584, 0x2599, 0x259f, 0x2588 };
+	int best = 0;
+	double least = 9, in = 0, off = 0;
+	if (depth < 8) {
+		for (int i = 0; i < 4; i++)
+			best |= (ink[i] > .5) << i;
+		if (best)
+			set_cell(y, x, block[best], c, KEEP, 0);
+		return;
+	}
+	for (int m = 0; m < 8; m++) { /* the others are these with the shades changed */
+		double sum[2] = { 0, 0 }, bad = 0;
+		int n[2] = { 0, 0 };
+		for (int i = 0; i < 4; i++)
+			sum[m >> i & 1] += ink[i], n[m >> i & 1]++;
+		for (int i = 0; i < 2; i++)
+			sum[i] /= imax(n[i], 1);
+		for (int i = 0; i < 4; i++)
+			bad += (ink[i] - sum[m >> i & 1]) * (ink[i] - sum[m >> i & 1]);
+		if (bad < least - 1e-4)
+			least = bad, best = m, off = sum[0], in = sum[1];
+	}
+	uint32_t bg = role(DK_BG);
+	set_cell(y, x, block[best], dk_mix(bg, c, in), dk_mix(bg, c, off), 0);
+}
+
 /* scale: half rows, which are as wide as a column, for a unit. */
 static void draw_big(int y0, const char *s, double scale, uint32_t top, uint32_t bottom)
 {
+	const char *term = getenv("TERM");
+	int quarters = unicode && !(term && !strcmp(term, "linux")); /* the font of the console has only halves */
 	double w = big_width(s, scale) * scale, thick = thickness(scale), gap = gap_of(scale);
 	int cols = (int)ceil(w), rows = (int)ceil((TALL + 2 * THICK) * scale / 2), x0 = (C - cols) / 2;
 
 	for (int r = 0; r < rows; r++)
 		for (int k = 0; k < cols; k++) {
-			double ink[2], px = (k + .5) / scale - THICK;
+			double ink[4], px = (k + .5) / scale - THICK;
 			const char *g = s;
 			for (; g[1]; g++) { /* the glyph that is nearest */
 				double gw = *g == ':' ? 0 : 1;
@@ -881,13 +923,27 @@ static void draw_big(int y0, const char *s, double scale, uint32_t top, uint32_t
 					break;
 				px -= gw + gap;
 			}
+			uint32_t c = dk_mix(top, bottom, (double)r / rows), bg = role(DK_BG);
+			if (quarters) {
+				double far = (thick - glyph_distance(*g, px, (2 * r + 1) / scale - THICK)) * scale;
+				if (far < -1.7)
+					continue; /* no edge is near */
+				for (int i = 0; i < 4; i++) {
+					double qx = px + (i % 2 ? .25 : -.25) / scale;
+					ink[i] = far > 1.7;
+					for (int h = 0; h < 2 && far <= 1.7; h++)
+						ink[i] += fmin(fmax(.5 + 2 * scale * (thick - glyph_distance(*g, qx, (2 * r + i / 2 + .25 + .5 * h) / scale - THICK)), 0), 1) / 2;
+				}
+				if (ink[0] + ink[1] + ink[2] + ink[3] > .04)
+					put_quarters(y0 + r, x0 + k, ink, c);
+				continue;
+			}
 			for (int h = 0; h < 2; h++) {
 				double py = (2 * r + h + .5) / scale - THICK;
 				ink[h] = fmin(fmax(.5 + (thick - glyph_distance(*g, px, py)) * scale, 0), 1);
 			}
 			if (ink[0] <= .02 && ink[1] <= .02)
 				continue;
-			uint32_t c = dk_mix(top, bottom, (double)r / rows), bg = role(DK_BG);
 			if (depth >= 8) {
 				uint32_t u = dk_mix(bg, c, ink[0]), l = dk_mix(bg, c, ink[1]);
 				set_cell(y0 + r, x0 + k, u == l ? ' ' : 0x2580, u, l, 0);
@@ -997,7 +1053,7 @@ static void draw_clock(void)
 	double left = fmax(left_of(&now_), 0), scale;
 	int s = (int)ceil(left - .001), rows, y, bar, today = R >= 11;
 	char t[16], info[80], b[8];
-	uint32_t c = phase_color(), low = now_.state == RUNS ? dk_mix(c, role(now_.phase == WORK ? DK_ACCENT2 : DK_S8), .55) : c;
+	uint32_t c = phase_color(), low = now_.state == RUNS && depth >= 8 ? dk_mix(c, role(now_.phase == WORK ? DK_ACCENT2 : DK_S8), .55) : c;
 
 	if (set.seconds || s < 60)
 		snprintf(t, sizeof t, "%d:%02d", s / 60, s % 60);

@@ -381,6 +381,26 @@ def test_colors_and_ascii(t):
         t.tmux("kill-server")
 
 
+def test_digits(t):
+    quarters = "[\u2596-\u259f]"
+    t.clock()
+    digits = lambda: "\n".join(t.tmux("capture-pane", "-p", "-e", "-t", "t").split("\n")[4:18])
+    t.start("--colors", "24bit", "--unicode")
+    t.see("until")
+    assert re.search(quarters, digits()), digits()
+    assert len(set(re.findall(r"[34]8;2;\d+;\d+;\d+", digits()))) > 20, digits()      # smooth edges
+    t.tmux("kill-server")
+    t.start("-t", "terminal", "--colors", "24bit", "--unicode")
+    t.see("until")
+    assert re.search(quarters, digits()), digits()
+    assert len(set(re.findall(r"\x1b\[(?:\d+;)*([39]\d)m(?=[\u2580-\u259f])", digits()))) == 1, digits()  # one color
+    t.tmux("kill-server")
+    t.env["TERM"] = "linux"                           # its font has only halves
+    t.tmux("new-session", "-d", "-s", "t", "-x", "100", "-y", "30", f"TERM=linux {DCZEN} --unicode; sleep 60")
+    t.see("until")
+    assert "\u2580" in digits() and not re.search(quarters, digits()), digits()
+
+
 def test_broken_files(t):
     for text in ("", "x" * 100000, "phase = work\n", "phase = what\nstate = runs\n", "phase=work\nstate=runs\nleft=nan\nlength=1500\n"
                  "at=1\nawake=1\nbegan=1\n", "phase=work\nstate=runs\nleft=1e300\nlength=-4\nat=inf\nawake=1\nbegan=1\n"):
