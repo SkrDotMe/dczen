@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION     "0.1.2"
+#define VERSION     "0.1.3"
 #define MAX_ROWS    300
 #define MAX_COLS    600
 #define MAX_MINUTES 180
@@ -796,7 +796,7 @@ static void tui_enter(void)
  * is known from them. It says nothing in the theme "terminal", or if it leaves the background
  * alone; then the theme is the shared one.
  */
-static int in_dcos, outer = -1, asked, told_text = -1;
+static int in_dcos, outer = -1, asked, told_text = -1, colors_asked;
 
 static int theme_of(int pick) { return pick == DK_SHARED && outer >= 0 ? outer : dk_choice_theme(pick); }
 
@@ -828,10 +828,51 @@ static void follow(int to)
 		use_theme(theme_pick);
 }
 
+/*
+ * A color is set and the terminal is asked which one it has now: is it the same one? Over ssh
+ * nothing else tells of the 24 bit colors, and dcos has them only if its own terminal does.
+ */
+#define ASK_COLOR "\033[0;38;2;1;2;3m\033P$qm\033\\\033[0m"
+
+static int all_colors(const char *s)
+{
+	return strstr(s, "8;2;1;2;3") || strstr(s, "8:2::1:2:3") || strstr(s, "8:2:1:2:3");
+}
+
+/* Not all terminals know the question, but they do know the one after it. */
+static int ask_terminal(void)
+{
+	static const char ask[] = ASK_COLOR "\033[c";
+	struct termios was, t;
+	struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+	char b[256] = "";
+	size_t n = 0;
+	ssize_t r;
+
+	if (tcgetattr(STDIN_FILENO, &was))
+		return 0;
+	t = was;
+	t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+	t.c_cc[VMIN] = 0;
+	t.c_cc[VTIME] = 0;
+	tcsetattr(STDIN_FILENO, TCSADRAIN, &t);
+	if (write(STDOUT_FILENO, ask, sizeof ask - 1) > 0)
+		while (n < sizeof b - 1 && poll(&p, 1, 1000) > 0 && (r = read(STDIN_FILENO, b + n, sizeof b - 1 - n)) > 0) {
+			b[n += (size_t)r] = 0;
+			const char *last = strstr(b, "\033[?");
+			if (last && strchr(last, 'c'))
+				break;
+		}
+	tcsetattr(STDIN_FILENO, TCSADRAIN, &was);
+	return all_colors(b);
+}
+
 static void ask_dcos(void)
 {
 	if (!in_dcos || !full_depth)
 		return;
+	if (colors_asked)
+		emitf(ASK_COLOR);
 	if (asked > 2)
 		follow(-1);
 	else
@@ -846,6 +887,15 @@ static void on_answer(const char *s)
 	unsigned what, r, g, b;
 	int c, now = dk_choice_theme(DK_SHARED);
 
+	if (!strncmp(s, "1$r", 3)) {
+		int bits = all_colors(s) ? 24 : 8;
+		if (bits != full_depth && colors_asked) {
+			full_depth = bits;
+			use_theme(theme_pick);
+			resized = 1; /* draw all of it */
+		}
+		return;
+	}
 	if (sscanf(s, "%2u;rgb:%4x/%4x/%4x", &what, &r, &g, &b) != 4)
 		return;
 	c = (int)(r >> 8 << 16 | g >> 8 << 8 | b >> 8);
@@ -868,10 +918,11 @@ static void on_answer(const char *s)
 
 /*
  * A digit is lines and arcs in a box of 1 x TALL, y down. How near a point is to them
- * tells how much of it is ink, so the edges are smooth in every size.
+ * tells how much of it is ink, so the edges are smooth in every size. The straight lines
+ * are as wide as whole pixels and begin at one, as they would have a blurred side otherwise.
  */
 #define TALL  1.7
-#define THICK .088 /* half of a line */
+#define THICK .1   /* half of a line */
 #define GAP   .46
 
 /* 'l' x y x y, 'a' x y r from to, in degrees, 'o' x y, half of the width and height, how square */
@@ -911,28 +962,93 @@ static double stroke_distance(const struct stroke *s, double x, double y)
 	            hypot(x - s->a - s->c * cos(to), y - s->b - s->c * sin(to)));
 }
 
-static double glyph_distance(char c, double x, double y)
+/* The scale is whole. The height is made so, too, by drawing a little higher or lower. */
+static double tall(double scale) { return round(TALL * scale); }
+static double to_pixel(double v, double scale) { return round(v * scale) / scale; }
+
+static double glyph_distance(char c, double x, double y, double scale)
 {
-	double d = 9;
+	double d = 9, down = tall(scale) / TALL;
+	y *= scale / down;
 	if (c == ':')
-		return fmin(hypot(x, y - .5), hypot(x, y - 1.2)) - .04; /* a little larger */
-	for (int i = 0; i < 4 && digits[c - '0'][i].kind; i++)
-		d = fmin(d, stroke_distance(&digits[c - '0'][i], x, y));
+		return fmin(hypot(x, y - to_pixel(.5, down)), hypot(x, y - to_pixel(1.2, down))) - .04; /* a little larger */
+	for (int i = 0; i < 4 && digits[c - '0'][i].kind; i++) {
+		struct stroke s = digits[c - '0'][i];
+		if (c == '1' || c == '4') { /* the others have their straight lines at the sides */
+			s.a = to_pixel(s.a, scale);
+			s.b = to_pixel(s.b, down);
+			s.c = to_pixel(s.c, scale);
+			s.d = to_pixel(s.d, down);
+		}
+		d = fmin(d, stroke_distance(&s, x, y));
+	}
 	return d;
 }
 
-/* In a small size the lines are thicker, or they would not be seen. */
-static double thickness(double scale) { return fmax(THICK, .62 / scale); }
-static double gap_of(double scale) { return GAP + 2 * (thickness(scale) - THICK); }
+static double thickness(double scale) { return fmax(round(2 * THICK * scale), 1) / 2 / scale; }
+static double gap_of(double scale) { return to_pixel(GAP - 2 * THICK, scale) + 2 * thickness(scale); }
 
 /* Of the text in units of a digit, with the lines. */
 static double big_width(const char *s, double scale)
 {
-	double w = 2 * THICK - gap_of(scale);
+	double w = 2 * thickness(scale) - gap_of(scale);
 	for (; *s; s++)
 		w += (*s == ':' ? 0 : 1) + gap_of(scale);
 	return w;
 }
+
+/* One of the colors 16-255 of the terminal. */
+static uint32_t palette(int i)
+{
+	static const uint8_t step[6] = { 0, 95, 135, 175, 215, 255 };
+	if (i >= 232)
+		return (uint32_t)(8 + 10 * (i - 232)) * 0x10101u;
+	i -= 16;
+	return (uint32_t)(step[i / 36] << 16 | step[i / 6 % 6] << 8 | step[i % 6]);
+}
+
+/*
+ * The color of an edge that has this much ink. Among 256 colors most of the shades between
+ * two are missing, and the nearest ones are gray or of another hue. So only those are taken
+ * that are really between the two. If there are none, the edge is sharp.
+ */
+static uint32_t shade(uint32_t bg, uint32_t c, double ink)
+{
+	static uint32_t from = 1u << 25, to, got[240];
+	static double at[240];
+	static int n;
+
+	if (depth != 8)
+		return dk_mix(bg, c, ink);
+	if (from != bg || to != c) {
+		uint32_t a = palette(dk_256(bg)), b = palette(dk_256(c));
+		double len = 0;
+		from = bg;
+		to = c;
+		n = 2;
+		at[0] = 0, got[0] = bg;
+		at[1] = 1, got[1] = c;
+		for (int s = 0; s < 24; s += 8)
+			len += pow((int)(b >> s & 255) - (int)(a >> s & 255), 2);
+		for (int i = 16; i < 256 && len > 0; i++) {
+			uint32_t x = palette(i);
+			double t = 0, off = 0;
+			for (int s = 0; s < 24; s += 8)
+				t += ((int)(x >> s & 255) - (int)(a >> s & 255)) * ((int)(b >> s & 255) - (int)(a >> s & 255)) / len;
+			for (int s = 0; s < 24; s += 8)
+				off += pow((int)(x >> s & 255) - (int)(a >> s & 255) - t * ((int)(b >> s & 255) - (int)(a >> s & 255)), 2);
+			if (t > .15 && t < .85 && off < fmin(.012, .1 * t * t) * len)
+				at[n] = t, got[n++] = x;
+		}
+	}
+	int best = 0;
+	for (int i = 1; i < n; i++)
+		if (fabs(at[i] - ink) < fabs(at[best] - ink))
+			best = i;
+	return got[best];
+}
+
+static int big_rows(double scale) { return (int)ceil(tall(scale) / 2 + thickness(scale) * scale); }
 
 /*
  * A cell from the ink in its quarters: the two shades and the block that are nearest to it.
@@ -964,8 +1080,8 @@ static void put_quarters(int y, int x, const double ink[4], uint32_t c)
 		if (bad < least - 1e-4)
 			least = bad, best = m, off = sum[0], in = sum[1];
 	}
-	uint32_t bg = role(DK_BG);
-	set_cell(y, x, block[best], dk_mix(bg, c, in), dk_mix(bg, c, off), 0);
+	uint32_t bg = role(DK_BG), one = shade(bg, c, in), two = shade(bg, c, off);
+	set_cell(y, x, one == two ? ' ' : block[best], one, two, 0);
 }
 
 /* scale: half rows, which are as wide as a column, for a unit. */
@@ -974,11 +1090,11 @@ static void draw_big(int y0, const char *s, double scale, uint32_t top, uint32_t
 	const char *term = getenv("TERM");
 	int quarters = unicode && !(term && !strcmp(term, "linux")); /* the font of the console has only halves */
 	double w = big_width(s, scale) * scale, thick = thickness(scale), gap = gap_of(scale);
-	int cols = (int)ceil(w), rows = (int)ceil((TALL + 2 * THICK) * scale / 2), x0 = (C - cols) / 2;
+	int cols = (int)round(w), rows = big_rows(scale), x0 = (C - cols) / 2;
 
 	for (int r = 0; r < rows; r++)
 		for (int k = 0; k < cols; k++) {
-			double ink[4], px = (k + .5) / scale - THICK;
+			double ink[4], px = (k + .5) / scale - thick;
 			const char *g = s;
 			for (; g[1]; g++) { /* the glyph that is nearest */
 				double gw = *g == ':' ? 0 : 1;
@@ -988,27 +1104,27 @@ static void draw_big(int y0, const char *s, double scale, uint32_t top, uint32_t
 			}
 			uint32_t c = dk_mix(top, bottom, (double)r / rows), bg = role(DK_BG);
 			if (quarters) {
-				double far = (thick - glyph_distance(*g, px, (2 * r + 1) / scale - THICK)) * scale;
+				double far = (thick - glyph_distance(*g, px, (2 * r + 1) / scale - thick, scale)) * scale;
 				if (far < -1.7)
 					continue; /* no edge is near */
 				for (int i = 0; i < 4; i++) {
 					double qx = px + (i % 2 ? .25 : -.25) / scale;
 					ink[i] = far > 1.7;
 					for (int h = 0; h < 2 && far <= 1.7; h++)
-						ink[i] += fmin(fmax(.5 + 2 * scale * (thick - glyph_distance(*g, qx, (2 * r + i / 2 + .25 + .5 * h) / scale - THICK)), 0), 1) / 2;
+						ink[i] += fmin(fmax(.5 + 2 * scale * (thick - glyph_distance(*g, qx, (2 * r + i / 2 + .25 + .5 * h) / scale - thick, scale)), 0), 1) / 2;
 				}
 				if (ink[0] + ink[1] + ink[2] + ink[3] > .04)
 					put_quarters(y0 + r, x0 + k, ink, c);
 				continue;
 			}
 			for (int h = 0; h < 2; h++) {
-				double py = (2 * r + h + .5) / scale - THICK;
-				ink[h] = fmin(fmax(.5 + (thick - glyph_distance(*g, px, py)) * scale, 0), 1);
+				double py = (2 * r + h + .5) / scale - thick;
+				ink[h] = fmin(fmax(.5 + (thick - glyph_distance(*g, px, py, scale)) * scale, 0), 1);
 			}
 			if (ink[0] <= .02 && ink[1] <= .02)
 				continue;
 			if (depth >= 8) {
-				uint32_t u = dk_mix(bg, c, ink[0]), l = dk_mix(bg, c, ink[1]);
+				uint32_t u = shade(bg, c, ink[0]), l = shade(bg, c, ink[1]);
 				set_cell(y0 + r, x0 + k, u == l ? ' ' : 0x2580, u, l, 0);
 			} else {
 				int u = ink[0] > .5, l = ink[1] > .5;
@@ -1116,7 +1232,7 @@ static void draw_clock(void)
 	double left = fmax(left_of(&now_), 0), scale;
 	int s = (int)ceil(left - .001), rows, y, bar, today = R >= 11;
 	char t[16], info[80], b[8];
-	uint32_t c = phase_color(), low = now_.state == RUNS && depth >= 8 ? dk_mix(c, role(now_.phase == WORK ? DK_ACCENT2 : DK_S8), .55) : c;
+	uint32_t c = phase_color(), low = now_.state == RUNS && depth > 8 ? dk_mix(c, role(now_.phase == WORK ? DK_ACCENT2 : DK_S8), .55) : c;
 
 	if (set.seconds || s < 60)
 		snprintf(t, sizeof t, "%d:%02d", s / 60, s % 60);
@@ -1125,11 +1241,11 @@ static void draw_clock(void)
 	/* name, air, the digits, air, bar, air, a line; and at the bottom today and the keys */
 	int room = R - 6 - 1 - 2 * today;
 	scale = fmin((C - 4) * .74 / big_width(t, 20), room * 2 / (TALL + 2 * THICK));
-	scale = fmin(scale, 26);
-	if (depth == 4 || !depth)
-		scale = floor(scale);
-	int large = scale >= 4.6;
-	rows = large ? (int)ceil((TALL + 2 * THICK) * scale / 2) : 1;
+	scale = floor(fmin(scale, 26));
+	while (scale >= 5 && (big_rows(scale) > room || big_width(t, scale) * scale > C - 2))
+		scale--; /* rounded up */
+	int large = scale >= 5;
+	rows = large ? big_rows(scale) : 1;
 	int air = large || R >= 12, block = rows + 3 + 3 * air;
 	y = imax((R - 1 - 2 * today - block) / 2, 0);
 
@@ -1142,7 +1258,7 @@ static void draw_clock(void)
 	else
 		put_mid(y, role(DK_BRIGHT), BOLD, t);
 	y += rows + air;
-	bar = imin(imax(large ? (int)(big_width(t, scale) * scale) : 0, 24), C - 2);
+	bar = imin(imax(large ? (int)round(big_width(t, scale) * scale) : 0, 24), C - 2);
 	draw_bar(y, (C - bar) / 2, bar, 1 - left / now_.length, c, role(DK_LINE));
 	y += 1 + air;
 
@@ -1444,7 +1560,7 @@ static int take_answers(char *b, int n)
 
 	for (int i = 0; i < n; i++) {
 		if (len < 0) {
-			if (in_dcos && b[i] == 27 && i + 1 < n && b[i + 1] == ']')
+			if (in_dcos && b[i] == 27 && i + 1 < n && (b[i + 1] == ']' || (b[i + 1] == 'P' && colors_asked)))
 				len = 0, i++;
 			else
 				b[left++] = b[i];
@@ -1818,8 +1934,11 @@ int main(int argc, char **argv)
 	depth = colors >= 0 ? colors : dk_color_bits();
 	if (depth && colors < 0 && shared.color >= 0)
 		depth = shared.color;
-	full_depth = depth;
 	in_dcos = getenv("DCOS") != NULL;
+	colors_asked = colors < 0 && shared.color < 0 && depth >= 8;
+	if (colors_asked && depth == 8 && !in_dcos && ask_terminal())
+		depth = 24;
+	full_depth = depth;
 	use_theme(theme_pick);
 	run();
 	return 0;

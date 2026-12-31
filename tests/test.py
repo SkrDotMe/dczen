@@ -73,8 +73,14 @@ class T:
         os.rename(self.home + "/.local/state/dczen/new", self.now_path)
 
     def tmux(self, *args):
-        return subprocess.run(["tmux", "-L", os.path.basename(self.home), "-f", "/dev/null", *args], env=self.env,
-                              text=True, capture_output=True).stdout
+        while True:
+            r = subprocess.run(["tmux", "-L", os.path.basename(self.home), "-f", "/dev/null", *args], env=self.env,
+                               text=True, capture_output=True)
+            if args[0] != "new-session" or not r.returncode:
+                return r.stdout
+            if os.environ.get("TELL"):
+                print("tmux again:", r.stderr.strip(), flush=True)
+            time.sleep(.02)                  # the one before is still ending after kill-server
 
     def start(self, *args, w=100, h=30):
         self.tmux("new-session", "-d", "-s", "t", "-x", str(w), "-y", str(h),
@@ -356,6 +362,46 @@ def test_themes(t):
     t.see("shared (ember)")
 
 
+def test_colors_asked(t):
+    """Over ssh only the terminal knows whether it has 24 bit colors. In dcos the answer can change."""
+    query, das, few, all_ = b"\x1bP$qm\x1b\\", b"\x1b[?62;22c", b"\x1bP1$r0;38;5;16m\x1b\\", b"\x1bP1$r0;38;2;1;2;3m\x1b\\"
+    for dcos, answers, args in ((0, [all_ + das], []), (0, [few + das], []), (0, [das], []), (0, [], ["--colors", "256"]),
+                                (1, [few, all_], [])):
+        t.clock(left=600)
+        pid, fd = pty.fork()
+        if not pid:
+            env = {**t.env, "DCOS": "1", "COLORTERM": "truecolor"} if dcos else t.env
+            os.execve(DCZEN, [DCZEN, "--unicode", *args], env)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        try:
+            for a in answers or [None]:
+                out, asked, end = b"", 0, time.time() + 1.6
+                while time.time() < end:
+                    if select.select([fd], [], [], .05)[0]:
+                        out += os.read(fd, 65536)
+                    if out.count(query) > asked:
+                        asked += 1
+                        os.write(fd, a or b"")
+                assert bool(asked) == (a is not None), (a, out)
+                frame = out.split(b"\x1b[2J")[-1].replace(b"\x1b[0;38;2;1;2;3m", b"")
+                assert b"[38;" in frame, frame
+                assert (b"8;2;" in frame) == (a is not None and all_ in a), (a, frame[-900:])
+        finally:
+            os.kill(pid, 9)                                      # nobody reads what it would still write
+            os.waitpid(pid, 0)
+            os.close(fd)
+
+
+def test_edges_with_256_colors(t):
+    """Of the shades between two colors only those that have the same hue."""
+    t.clock(left=1484)
+    t.start("-t", "ember", "--colors", "256", "--unicode")
+    t.see("until")
+    digits = "\n".join(t.tmux("capture-pane", "-p", "-e", "-t", "t").split("\n")[4:18])
+    used = {int(x) for x in re.findall(r"[34]8;5;(\d+)", digits)}
+    assert 215 in used and len(used) > 2 and not [x for x in used if x > 236], used  # no gray but the darkest
+
+
 def test_theme_of_dcos(t):
     """In dcos the theme is that of dcos, which tells its text and background."""
     nord, dracula = ("d8dee9", "2e3440"), ("f8f8f2", "282a36")
@@ -395,7 +441,7 @@ def test_theme_of_dcos(t):
         live(8, bg("140d0d"))
         t.file(".config/dczen/config", "theme = paper\n")
     finally:
-        os.kill(pid, 15)
+        os.kill(pid, 9)                                      # nobody reads what it would still write
         os.waitpid(pid, 0)
         os.close(fd)
     t.env["DCOS"] = "1"                                      # a terminal that is not dcos after all
