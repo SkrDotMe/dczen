@@ -7,13 +7,18 @@ Best used with "make debug", which adds the address and undefined behaviour sani
 The tests do not wait for periods to end: they write the file of the clock.
 """
 import datetime
+import fcntl
 import json
 import os
+import pty
 import re
+import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -349,6 +354,55 @@ def test_themes(t):
     time.sleep(1.2)
     t.keys("t")
     t.see("shared (ember)")
+
+
+def test_theme_of_dcos(t):
+    """In dcos the theme is that of dcos, which tells its text and background."""
+    nord, dracula = ("d8dee9", "2e3440"), ("f8f8f2", "282a36")
+    asks, screen = b"\x1b]11;?\x1b\\", {"colors": nord, "out": b"", "pieces": False}
+    t.file(".config/dc/config", "theme = ember\n")
+    pid, fd = pty.fork()
+    if not pid:
+        os.execve(DCZEN, [DCZEN, "--colors", "24bit", "--unicode"], {**t.env, "DCOS": "1"})
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+
+    def live(seconds, until=None):
+        end, screen["out"] = time.time() + seconds, b""
+        while time.time() < end and not (until and until in screen["out"]):
+            if not select.select([fd], [], [], .05)[0]:
+                continue
+            new = os.read(fd, 65536)
+            screen["out"] += new
+            if asks in new and screen["colors"]:
+                a = "".join(f"\x1b]{n};rgb:" + "/".join(c[i:i + 2] * 2 for i in (0, 2, 4)) + "\x1b\\"
+                            for n, c in zip((10, 11), screen["colors"])).encode()
+                for part in ([a[i:i + 7] for i in range(0, len(a), 7)] if screen["pieces"] else [a]):
+                    os.write(fd, part)
+                    time.sleep(.04 if screen["pieces"] else 0)
+        assert until is None or until in screen["out"], (until, screen["out"][-3000:])
+
+    bg = lambda c: "48;2;{};{};{}m".format(*bytes.fromhex(c)).encode()
+    try:
+        live(5, bg(nord[1]))
+        screen["colors"], screen["pieces"] = dracula, True   # another theme, only for dcos
+        live(5, bg(dracula[1]))
+        live(2.5)                                            # the letters of an answer are not keys
+        assert not t.read(t.config_path) and not t.now(), (t.read(t.config_path), t.now())
+        os.write(fd, b"t")
+        live(4, b"of dcos (dracula)")
+        os.write(fd, b"\x1b")
+        screen["colors"] = None                              # its theme "terminal": the shared one
+        live(8, bg("140d0d"))
+        t.file(".config/dczen/config", "theme = paper\n")
+    finally:
+        os.kill(pid, 15)
+        os.waitpid(pid, 0)
+        os.close(fd)
+    t.env["DCOS"] = "1"                                      # a terminal that is not dcos after all
+    t.start("--colors", "24bit")
+    t.see("Space start")
+    t.keys("t")
+    t.see("Theme paper")
 
 
 def test_sizes(t):

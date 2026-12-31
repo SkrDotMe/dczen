@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION     "0.1.1"
+#define VERSION     "0.1.2"
 #define MAX_ROWS    300
 #define MAX_COLS    600
 #define MAX_MINUTES 180
@@ -790,15 +790,78 @@ static void tui_enter(void)
 	resized = 1;
 }
 
+/*
+ * In a tab of dcos the shared choice means the theme that dcos has, also when that was
+ * chosen for dcos only. dcos tells its text and background, as terminals do, and the theme
+ * is known from them. It says nothing in the theme "terminal", or if it leaves the background
+ * alone; then the theme is the shared one.
+ */
+static int in_dcos, outer = -1, asked, told_text = -1;
+
+static int theme_of(int pick) { return pick == DK_SHARED && outer >= 0 ? outer : dk_choice_theme(pick); }
+
+static const char *theme_name(char *o, size_t size)
+{
+	if (theme_pick != DK_SHARED || outer < 0)
+		return dk_choice_name(theme_pick, o, size);
+	snprintf(o, size, "of dcos (%s)", dk_theme_get(outer)->name);
+	return o;
+}
+
 static void use_theme(int pick)
 {
 	static int keep = -1; /* what the user wants for the background */
 	if (keep < 0)
 		keep = paint;
 	theme_pick = pick;
-	theme = dk_theme_get(dk_choice_theme(pick));
+	theme = dk_theme_get(theme_of(pick));
 	paint = keep && theme->kind != DK_TERMINAL;
 	depth = theme->kind == DK_TERMINAL && full_depth ? 4 : full_depth;
+}
+
+static void follow(int to)
+{
+	if (to == outer)
+		return;
+	outer = to;
+	if (theme_pick == DK_SHARED)
+		use_theme(theme_pick);
+}
+
+static void ask_dcos(void)
+{
+	if (!in_dcos || !full_depth)
+		return;
+	if (asked > 2)
+		follow(-1);
+	else
+		asked++;
+	emitf("\033]10;?\033\\\033]11;?\033\\");
+	flush_out();
+}
+
+/* 10;rgb:d6d6/dede/ebeb and then 11 with the background */
+static void on_answer(const char *s)
+{
+	unsigned what, r, g, b;
+	int c, now = dk_choice_theme(DK_SHARED);
+
+	if (sscanf(s, "%2u;rgb:%4x/%4x/%4x", &what, &r, &g, &b) != 4)
+		return;
+	c = (int)(r >> 8 << 16 | g >> 8 << 8 | b >> 8);
+	if (what == 10)
+		told_text = c;
+	if (what != 11)
+		return;
+	asked = 0;
+	for (int i = -1; i < dk_theme_count(); i++) { /* the shared one first, as two may look the same */
+		const struct dk_theme *t = dk_theme_get(i < 0 ? now : i);
+		if ((int)t->c[DK_BG] == c && (int)t->c[DK_TEXT] == told_text) {
+			follow(i < 0 ? now : i);
+			return;
+		}
+	}
+	follow(-1);
 }
 
 /* ------------------------------------------------------- the large digits */
@@ -995,7 +1058,7 @@ static void draw_footer(void)
 	if (mode == M_THEME) {
 		char name[80];
 		x = put(R - 1, x, role(DK_ACCENT), BOLD, "Theme ");
-		x = put(R - 1, x, role(DK_BRIGHT), BOLD, dk_choice_name(theme_pick, name, sizeof name)) + 2;
+		x = put(R - 1, x, role(DK_BRIGHT), BOLD, theme_name(name, sizeof name)) + 2;
 		x = hint(x, "↑↓", "next");
 		x = hint(x, "Enter", theme_pick < 0 ? "keep" : "only here");
 		if (theme_pick >= 0)
@@ -1369,6 +1432,35 @@ static int parse_key(const char *b, int n, int *key)
 	return i + 1;
 }
 
+/*
+ * Takes what the terminal answers out of the keys. An answer may come in pieces, and its
+ * letters must not be taken for keys. Returns how many bytes are left.
+ */
+static int take_answers(char *b, int n)
+{
+	static char text[64];
+	static int len = -1; /* of the answer that is coming; -1 = none */
+	int left = 0;
+
+	for (int i = 0; i < n; i++) {
+		if (len < 0) {
+			if (in_dcos && b[i] == 27 && i + 1 < n && b[i + 1] == ']')
+				len = 0, i++;
+			else
+				b[left++] = b[i];
+		} else if (b[i] == 7 || b[i] == '\\') {
+			text[len] = 0;
+			len = -1;
+			on_answer(text);
+		} else if (b[i] != 27 && ++len < LEN(text)) {
+			text[len - 1] = b[i];
+		} else if (b[i] != 27) {
+			len = -1; /* not an answer to us */
+		}
+	}
+	return left;
+}
+
 static void read_keys(void)
 {
 	char b[1024];
@@ -1385,7 +1477,7 @@ static void read_keys(void)
 				quit = 1;
 			return;
 		}
-		n += (int)r;
+		n = take_answers(b, n + (int)r);
 		b[n] = 0;
 		while (at < n && !quit && (len = parse_key(b + at, n - at, &key))) {
 			on_key(key);
@@ -1466,6 +1558,7 @@ static void run(void)
 	setup_signals();
 	clock_do(A_LOOK);
 	tui_enter();
+	ask_dcos();
 	render();
 	while (!quit) {
 		struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
@@ -1492,6 +1585,8 @@ static void run(void)
 		/* Another dc program may have saved a theme for all. */
 		if (theme_pick == DK_SHARED && mode != M_THEME && dk_changed())
 			use_theme(theme_pick);
+		if (!r)
+			ask_dcos();
 		if (r > 0 && p.revents & (POLLERR | POLLNVAL))
 			break;
 		clock_do(A_LOOK);
@@ -1724,6 +1819,7 @@ int main(int argc, char **argv)
 	if (depth && colors < 0 && shared.color >= 0)
 		depth = shared.color;
 	full_depth = depth;
+	in_dcos = getenv("DCOS") != NULL;
 	use_theme(theme_pick);
 	run();
 	return 0;

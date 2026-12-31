@@ -86,6 +86,10 @@ They are in `~/.config/dczen/config`, and [config.example](config.example) has a
 theme, the background, the colors, the mouse and `ascii` come from the settings that the dc programs
 share, `~/.config/dc/config`, if you have made that file.
 
+In a tab of [dcos](https://github.com/SkrDotMe/dcos) dczen has the theme of dcos and changes with it,
+also when you chose that for dcos only. If dczen has a theme of its own, it keeps that; `t`, `shared`
+and `Enter` take it off.
+
 ## Files
 
 | File | |
